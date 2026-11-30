@@ -33,9 +33,9 @@
 
 - **SQL Injection Auditing**: UNION-based + DIOS extraction, Error-based (`extractvalue` / `updatexml` / `rand`), POST form & Base64-encoded parameter testing, and targeted table/column dumping.
 - **Discovery & Crawling**: Automated dork generation & search-engine scanning, admin/login panel finder, SQLi login bypass testing, and link crawling with XSS/LFI probing.
-- **Utilities & Recon**: Hash identification, digest generation, wordlist cracking, DNS resolution, HTTP fingerprinting, and Reverse IP lookup.
-- **Structured Reporting**: Deduplicated per-host `.txt` artifacts and `*_report.json` files saved under `output/<host>/`.
-- **Configurable Transport**: User-Agent rotation, custom HTTP timeouts, max `ORDER BY` columns, and HTTP/SOCKS proxy support.
+- **Utilities & Recon**: Hash identification, digest generation, wordlist cracking, DNS resolution, HTTP fingerprinting, Reverse IP lookup, and Smart Auto target detection.
+- **Structured Reporting**: Deduplicated per-host `.txt` artifacts, `*_report.json`, and self-contained CSP-hardened `*_report.html` web reports saved under `output/<host>/` with restrictive permissions.
+- **Secure-by-Default Transport**: SSL certificate verification enabled by default, bounded response reads, proxy URL validation & credential masking, and path-traversal-safe output paths.
 
 ---
 
@@ -54,6 +54,7 @@
 | `08` | Discovery | **Crawler & Fuzzer** | Crawl parameterized links and probe XSS / LFI |
 | `09` | Utilities | **Hash Toolkit** | Identify hash type, generate digests, or crack via wordlist |
 | `10` | Utilities | **Recon & Reverse IP** | DNS resolution, HTTP fingerprint, and Reverse IP |
+| `12` | Utilities | **Smart Auto Audit** | Auto-detect target (URL/domain/IP/hash/dork/file) & run |
 | `99` | Utilities | **Runtime Settings** | Configure timeout, max columns, proxy, and output dir |
 
 ---
@@ -117,9 +118,9 @@ python3 main.py -m hash -t "5d41402abc4b2a76b9719d911017c592" --mode identify
 
 | Flag | Description |
 | :--- | :--- |
-| `-m, --module` | Module to run (`sqli`, `admin`, `crawl`, `dork`, `recon`, `hash`) |
-| `-t, --target` | Target URL, domain, dork, or hash value |
-| `--mode` | Sub-mode (`union`/`error` for `sqli`; `identify`/`generate`/`crack` for `hash`) |
+| `-m, --module` | Module to run (`auto`, `sqli`, `admin`, `login`, `crawl`, `dork`, `recon`, `hash`) |
+| `-t, --target` | Target URL, domain, IP, dork, hash, or file path |
+| `--mode` | Sub-mode (`auto`/`union`/`error` for `sqli`; `auto`/`identify`/`generate`/`crack` for `hash`) |
 | `-w, --wordlist` | Wordlist path for `admin` or `hash` cracking |
 | `--pages` | Pages per search engine for `dork` scanner (default: `1`) |
 | `--timeout` | HTTP request timeout in seconds |
@@ -142,7 +143,8 @@ XSQLI/
     │   ├── base.py              # BaseModule ABC, Finding, ScanResult, Severity
     │   ├── http_client.py       # HttpClient & normalized HttpResponse
     │   ├── payloads.py          # PayloadRegistry & TamperProfile
-    │   └── reporter.py          # ResultReporter (per-host text + JSON reports)
+    │   ├── reporter.py          # ResultReporter (per-host text, JSON, & HTML reports)
+    │   └── smart.py             # Smart input classification & form field extraction
     ├── data/
     │   ├── admin_panels.txt     # Admin/login path wordlist
     │   ├── country_tlds.txt     # Country TLD list for dorking
