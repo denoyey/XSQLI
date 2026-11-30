@@ -6,6 +6,7 @@ import re
 from typing import Any, List, Optional, Tuple
 
 from xnoname.core.base import BaseModule, Finding, ScanResult, Severity
+from xnoname.core.smart import detect_hash_algo
 
 
 class HashToolkit(BaseModule):
@@ -69,61 +70,80 @@ class HashToolkit(BaseModule):
 
     def run(
         self,
-        action: str = "identify",
+        action: str = "auto",
         value: str = "",
-        algorithm: str = "md5",
+        algorithm: str = "auto",
         wordlist_path: Optional[str] = None,
         **kwargs: Any,
     ) -> ScanResult:
-        result = ScanResult(module_name=f"{self.name}_{action}", target=value or "hash")
-        if not value:
+        cleaned = value.strip()
+        resolved_action = action.lower().strip() if action else "auto"
+        if resolved_action == "auto":
+            matches = self.identify_hash(cleaned) if cleaned else []
+            if matches:
+                resolved_action = "crack" if wordlist_path and detect_hash_algo(cleaned) else "identify"
+            else:
+                resolved_action = "generate"
+
+        result = ScanResult(module_name=f"{self.name}_{resolved_action}", target=cleaned or "hash")
+        if not cleaned:
             result.errors.append("Input hash or text value is required.")
+            self.reporter.save_scan_result(result)
             return result
 
-        if action == "identify":
-            matches = self.identify_hash(value)
+        if resolved_action == "identify":
+            matches = self.identify_hash(cleaned)
             detail = ", ".join(matches) if matches else "Unknown hash format"
             result.add_finding(
                 Finding(
                     category="hash_identify",
-                    target=value,
+                    target=cleaned,
                     detail=detail,
                     severity=Severity.INFO,
                 )
             )
-        elif action == "generate":
-            try:
-                digest = self.compute_hash(value, algorithm=algorithm)
-                result.add_finding(
-                    Finding(
-                        category="hash_generate",
-                        target=value,
-                        detail=f"{algorithm.upper()}: {digest}",
-                        severity=Severity.INFO,
+        elif resolved_action == "generate":
+            algos = list(self.SUPPORTED_ALGOS.keys()) if algorithm in ("auto", "all", "") else [algorithm]
+            for algo in algos:
+                try:
+                    digest = self.compute_hash(cleaned, algorithm=algo)
+                    result.add_finding(
+                        Finding(
+                            category="hash_generate",
+                            target=cleaned,
+                            detail=f"{algo.upper()}: {digest}",
+                            severity=Severity.INFO,
+                        )
                     )
-                )
-            except ValueError as exc:
-                result.errors.append(str(exc))
-        elif action == "crack":
+                except ValueError as exc:
+                    result.errors.append(str(exc))
+        elif resolved_action == "crack":
             if not wordlist_path:
                 result.errors.append("Wordlist path is required for cracking.")
+                self.reporter.save_scan_result(result)
                 return result
+            resolved_algo = (
+                detect_hash_algo(cleaned) or "md5"
+                if algorithm in ("auto", "")
+                else algorithm
+            )
             try:
-                cracked = self.crack_with_wordlist(value, wordlist_path, algorithm=algorithm)
+                cracked = self.crack_with_wordlist(cleaned, wordlist_path, algorithm=resolved_algo)
                 if cracked is not None:
                     result.add_finding(
                         Finding(
                             category="hash_cracked",
-                            target=value,
-                            detail=f"Plaintext match ({algorithm.upper()}): {cracked}",
+                            target=cleaned,
+                            detail=f"Plaintext match ({resolved_algo.upper()}): {cracked}",
                             severity=Severity.HIGH,
                         )
                     )
                 else:
-                    result.errors.append("Hash not found in wordlist.")
+                    result.errors.append(f"Hash not found in wordlist ({resolved_algo.upper()}).")
             except (ValueError, FileNotFoundError) as exc:
                 result.errors.append(str(exc))
         else:
             result.errors.append(f"Unknown hash action: {action}")
 
+        self.reporter.save_scan_result(result)
         return result

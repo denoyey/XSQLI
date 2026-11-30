@@ -24,6 +24,7 @@ class ReverseIPLookup(BaseModule):
         host = self.normalize_host(target)
         if not host:
             result.errors.append("Target domain or IP is required.")
+            self.reporter.save_scan_result(result)
             return result
 
         try:

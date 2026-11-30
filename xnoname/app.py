@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from xnoname.config import AppConfig
-from xnoname.core import HttpClient, ResultReporter, ScanResult
+from xnoname.core import HttpClient, ResultReporter, ScanResult, classify_input, extract_form_fields, normalize_url
 from xnoname.modules import (
     AdminFinderModule,
     CrawlerScanner,
@@ -47,6 +47,7 @@ class XNonameApp:
             [
                 ("09", "Hash Toolkit", "Identify hash type, generate digests, or crack via wordlist"),
                 ("10", "Recon & Reverse IP", "DNS resolution, HTTP fingerprint, and Reverse IP"),
+                ("12", "Smart Auto Audit", "Auto-detect target (URL/domain/IP/hash/dork/file) & run"),
                 ("99", "Runtime Settings", "Configure timeout, max columns, proxy, and output dir"),
                 ("00", "Exit", "Quit XNONAME"),
             ],
@@ -89,13 +90,41 @@ class XNonameApp:
             "9": self._handle_hash_tools,
             "10": self._handle_recon,
             "11": self._handle_sqli_dump,
+            "12": self._handle_smart_auto,
+            "auto": self._handle_smart_auto,
             "99": self._handle_settings,
         }
+
+    def _rebuild_http_client(self) -> None:
+        self.http = HttpClient(self.config)
+        for mod in (
+            self.sqli,
+            self.dork_gen,
+            self.dork_scan,
+            self.admin_finder,
+            self.login_bypass,
+            self.crawler,
+            self.recon,
+        ):
+            mod.http = self.http
+
+    def _ask_int(self, prompt_text: str, default: int, minimum: int = 1) -> int:
+        raw = self.ui.ask(prompt_text, default=str(default)).strip()
+        try:
+            return max(minimum, int(raw))
+        except ValueError:
+            self.ui.warning(f"Invalid number '{raw}', using default {default}.")
+            return default
+
+    def _show_html_report_hint(self) -> None:
+        if self.reporter.last_html_path:
+            self.ui.success(f"HTML report saved: {self.reporter.last_html_path}")
 
     def _run_and_render(self, label: str, fn: Callable[[], ScanResult]) -> None:
         with self.ui.status(f"Running {label}..."):
             result = fn()
         self.ui.render_result(result)
+        self._show_html_report_hint()
 
     def _load_targets_from_input(self, raw_input: str) -> Tuple[str, Optional[List[str]]]:
         cleaned = raw_input.strip()
@@ -139,7 +168,8 @@ class XNonameApp:
         )
 
     def _handle_sqli_post_b64(self) -> None:
-        url = self.ui.ask("Target URL (e.g. http://testphp.vulnweb.com/search.php)").strip()
+        raw_url = self.ui.ask("Target URL (e.g. http://testphp.vulnweb.com/search.php)").strip()
+        url = normalize_url(raw_url)
         if not url:
             self.ui.error("Target URL cannot be empty.")
             return
@@ -148,18 +178,35 @@ class XNonameApp:
         post_data: Optional[Dict[str, str]] = None
         post_param: Optional[str] = None
         if method == "POST":
-            raw_data = self.ui.ask("POST body key=val pairs (comma-separated, e.g. searchFor=test,goButton=go)")
+            raw_data = self.ui.ask(
+                "POST body key=val pairs (comma-separated, blank = auto-detect form)",
+                default="",
+            )
             post_data = {}
             for pair in raw_data.split(","):
                 if "=" in pair:
                     k, v = pair.split("=", 1)
-                    post_data[k.strip()] = v.strip()
-            post_param = self.ui.ask("Parameter name to test (e.g. searchFor)")
+                    if k.strip():
+                        post_data[k.strip()] = v.strip()
+            if not post_data:
+                page = self.http.get(url)
+                if not page.error and page.text:
+                    u_f, p_f = extract_form_fields(page.text)
+                    for fname in (u_f, p_f):
+                        if fname:
+                            post_data[fname] = "test"
+                    if post_data:
+                        self.ui.info(f"Auto-detected POST fields: {', '.join(post_data.keys())}")
+            if not post_data:
+                self.ui.error("No POST parameters provided or detected.")
+                return
+            default_param = next(iter(post_data))
+            post_param = self.ui.ask("Parameter name to test", default=default_param).strip() or default_param
         self._run_and_render(
             f"SQLi {method}",
             lambda: self.sqli.run(
                 target=url,
-                mode="union",
+                mode="auto",
                 method=method,
                 post_data=post_data,
                 post_param=post_param,
@@ -170,7 +217,7 @@ class XNonameApp:
     def _handle_dork_gen(self) -> None:
         kw_raw = self.ui.ask("Keywords (comma-separated)", default="product,news,article")
         ext_raw = self.ui.ask("Extensions (comma-separated)", default=".php,.aspx")
-        count = int(self.ui.ask("Number of dorks (1-800)", default="25"))
+        count = self._ask_int("Number of dorks (1-800)", default=25, minimum=1)
         keywords = [k.strip() for k in kw_raw.split(",") if k.strip()]
         extensions = [e.strip() for e in ext_raw.split(",") if e.strip()]
         self._run_and_render(
@@ -180,12 +227,13 @@ class XNonameApp:
 
     def _handle_dork_scan(self) -> None:
         dork = self.ui.ask("Dork query (e.g. inurl:artists.php?artist=)").strip()
-        pages = int(self.ui.ask("Pages per engine", default="1"))
+        pages = self._ask_int("Pages per engine", default=1, minimum=1)
         check_sqli = self.ui.confirm("Probe discovered parameterized URLs for SQL errors?", default=True)
         auto_exploit = self.ui.confirm("Auto-run SQLi Union audit on SQLi candidates?", default=False) if check_sqli else False
         with self.ui.status("Running Dork Scanner..."):
             result = self.dork_scan.run(dork=dork, pages=pages, check_sqli=check_sqli)
         self.ui.render_result(result)
+        self._show_html_report_hint()
         if auto_exploit:
             candidates = [f.target for f in result.findings if f.category == "dork_sqli_candidate"]
             if candidates:
@@ -204,15 +252,15 @@ class XNonameApp:
 
     def _handle_login_bypass(self) -> None:
         target = self.ui.ask("Login form action URL (e.g. http://testphp.vulnweb.com/userinfo.php)").strip()
-        user_field = self.ui.ask("Username field name", default="username")
-        pass_field = self.ui.ask("Password field name", default="password")
+        user_field = self.ui.ask("Username field name (blank = auto-detect)", default="")
+        pass_field = self.ui.ask("Password field name (blank = auto-detect)", default="")
         indicator = self.ui.ask("Success text indicator (optional)", default="")
         self._run_and_render(
             "Login Bypass",
             lambda: self.login_bypass.run(
                 target=target,
-                user_field=user_field,
-                pass_field=pass_field,
+                user_field=user_field or None,
+                pass_field=pass_field or None,
                 success_indicator=indicator or None,
             ),
         )
@@ -225,6 +273,7 @@ class XNonameApp:
         with self.ui.status("Running Crawler & Fuzzer..."):
             result = self.crawler.run(target=target, check_xss=check_xss, check_lfi=check_lfi)
         self.ui.render_result(result)
+        self._show_html_report_hint()
         if auto_sqli:
             host = self.reporter.extract_host(target)
             links_file = self.config.output_dir / host / "crawled_links.txt"
@@ -234,12 +283,12 @@ class XNonameApp:
                     self._run_and_render("Crawled Links SQLi Audit", lambda: self.sqli.run(targets=links, mode="union"))
 
     def _handle_hash_tools(self) -> None:
-        action = self.ui.ask("Action (identify / generate / crack)", default="identify").lower()
+        action = self.ui.ask("Action (auto / identify / generate / crack)", default="auto").lower()
         value = self.ui.ask("Hash or plaintext value (e.g. 5d41402abc4b2a76b9719d911017c592)").strip()
-        algo = "md5"
+        algo = "auto"
         wl = None
         if action in ("generate", "crack"):
-            algo = self.ui.ask("Algorithm (md5 / sha1 / sha256 / sha512)", default="md5")
+            algo = self.ui.ask("Algorithm (auto / md5 / sha1 / sha256 / sha512)", default="auto")
         if action == "crack":
             wl = self.ui.ask("Wordlist file path")
         self._run_and_render(
@@ -268,6 +317,7 @@ class XNonameApp:
         with self.ui.status("Running Host Recon..."):
             result = self.recon.run(target=target)
         self.ui.render_result(result)
+        self._show_html_report_hint()
         host = self.recon.normalize_host(target)
         rev_file = self.config.output_dir / host / "reverse_ip_domains.txt"
         if rev_file.is_file() and self.ui.confirm("Crawl & SQLi-check discovered co-hosted domains?", default=False):
@@ -284,6 +334,107 @@ class XNonameApp:
             else:
                 self.ui.warning("No parameterized links found on co-hosted domains.")
 
+    def _run_smart_auto(
+        self,
+        raw_input: str,
+        wordlist: Optional[str] = None,
+        pages: int = 1,
+    ) -> None:
+        kind, normalized = classify_input(raw_input)
+        if kind == "empty":
+            self.ui.error("Input cannot be empty.")
+            return
+
+        self.ui.info(f"Smart Auto detected: [{kind.upper()}] -> {normalized}")
+
+        if kind == "file":
+            _, targets = self._load_targets_from_input(normalized)
+            if not targets:
+                self.ui.error(f"No valid targets found in file: {normalized}")
+                return
+            self._run_and_render(
+                f"Smart SQLi Batch ({len(targets)} targets)",
+                lambda: self.sqli.run(targets=targets, mode="auto"),
+            )
+            return
+
+        if kind == "dork":
+            self._run_and_render(
+                "Smart Dork Scanner",
+                lambda: self.dork_scan.run(dork=normalized, pages=pages, check_sqli=True),
+            )
+            return
+
+        if kind == "hash":
+            self._run_and_render(
+                "Smart Hash Toolkit",
+                lambda: self.hash_tools.run(action="auto", value=normalized, wordlist_path=wordlist),
+            )
+            return
+
+        if kind == "sqli_url":
+            self._run_and_render(
+                "Smart SQLi Auto Audit",
+                lambda: self.sqli.run(target=normalized, mode="auto"),
+            )
+            return
+
+        if kind == "login_url":
+            self._run_and_render(
+                "Smart Login Bypass",
+                lambda: self.login_bypass.run(target=normalized),
+            )
+            return
+
+        if kind == "web_url":
+            self._run_and_render(
+                "Smart Crawler & Fuzzer",
+                lambda: self.crawler.run(target=normalized, check_xss=True, check_lfi=True),
+            )
+            host = self.reporter.extract_host(normalized)
+            links_file = self.config.output_dir / host / "crawled_links.txt"
+            if links_file.is_file():
+                links = [l.strip() for l in links_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+                if links:
+                    self._run_and_render(
+                        "Smart SQLi on Crawled Links",
+                        lambda: self.sqli.run(targets=links, mode="auto"),
+                    )
+            return
+
+        if kind in ("ip", "domain"):
+            self._run_and_render(
+                "Smart Host Recon",
+                lambda: self.recon.run(target=normalized),
+            )
+            self._run_and_render(
+                "Smart Admin Finder",
+                lambda: self.admin_finder.run(target=normalized, wordlist_path=wordlist),
+            )
+            self._run_and_render(
+                "Smart Crawler & Fuzzer",
+                lambda: self.crawler.run(target=normalize_url(normalized), check_xss=True, check_lfi=True),
+            )
+            return
+
+        if "," in normalized:
+            keywords = [k.strip() for k in normalized.split(",") if k.strip()]
+            self._run_and_render(
+                "Smart Dork Generator",
+                lambda: self.dork_gen.run(keywords=keywords, count=25),
+            )
+        else:
+            self._run_and_render(
+                "Smart Hash Generator",
+                lambda: self.hash_tools.run(action="generate", value=normalized, algorithm="auto"),
+            )
+
+    def _handle_smart_auto(self, prefill: Optional[str] = None) -> None:
+        raw = prefill if prefill is not None else self.ui.ask(
+            "Enter any target (URL, domain, IP, hash, dork, or file path)"
+        )
+        self._run_smart_auto(raw)
+
     def _handle_settings(self) -> None:
         self.ui.render_kv_table(
             "Current Runtime Configuration",
@@ -295,21 +446,11 @@ class XNonameApp:
                 ("output_dir", str(self.config.output_dir)),
             ],
         )
-        self.config.timeout = int(self.ui.ask("HTTP timeout (seconds)", default=str(self.config.timeout)))
-        self.config.max_columns = int(self.ui.ask("Max ORDER BY columns", default=str(self.config.max_columns)))
+        self.config.timeout = self._ask_int("HTTP timeout (seconds)", default=self.config.timeout, minimum=1)
+        self.config.max_columns = self._ask_int("Max ORDER BY columns", default=self.config.max_columns, minimum=1)
         proxy_in = self.ui.ask("HTTP/SOCKS proxy URL (blank for direct)", default=self.config.proxy or "")
-        self.config.proxy = proxy_in or None
-        self.http = HttpClient(self.config)
-        for mod in (
-            self.sqli,
-            self.dork_gen,
-            self.dork_scan,
-            self.admin_finder,
-            self.login_bypass,
-            self.crawler,
-            self.recon,
-        ):
-            mod.http = self.http
+        self.config.proxy = proxy_in.strip() or None
+        self._rebuild_http_client()
         self.ui.success("Configuration updated.")
 
     def run_interactive(self) -> None:
@@ -319,14 +460,25 @@ class XNonameApp:
                 self.ui.clear()
                 self.ui.render_header()
                 self.ui.render_menu(self.MENU_SECTIONS)
-                choice = self.ui.ask("Select module ID", default="00").strip()
-                if choice in ("00", "0", "exit", "quit", "q"):
+                choice = self.ui.ask("Select module ID (or paste target for Smart Auto)", default="00").strip()
+                if choice.lower() in ("00", "0", "exit", "quit", "q"):
                     self.ui.info("Closing XNONAME.")
                     break
 
-                handler = self._actions.get(choice)
+                handler = self._actions.get(choice.lower())
                 if not handler:
-                    self.ui.error(f"Invalid selection: {choice}")
+                    kind, _ = classify_input(choice)
+                    if kind not in ("empty", "text"):
+                        self.ui.clear()
+                        self.ui.render_header()
+                        try:
+                            self._handle_smart_auto(choice)
+                        except KeyboardInterrupt:
+                            self.ui.warning("Operation interrupted by user.")
+                        except Exception as exc:  # pragma: no cover - interactive guard
+                            self.ui.error(f"Unexpected error: {exc}")
+                    else:
+                        self.ui.error(f"Invalid selection: {choice}")
                 else:
                     self.ui.clear()
                     self.ui.render_header()
@@ -345,28 +497,37 @@ class XNonameApp:
     def run_cli(self, args: argparse.Namespace) -> int:
         """Execute a single module non-interactively from CLI flags."""
         if args.timeout:
-            self.config.timeout = args.timeout
+            self.config.timeout = max(1, args.timeout)
         if args.proxy:
             self.config.proxy = args.proxy
         if args.output_dir:
             self.config.output_dir = Path(args.output_dir)
-        self.http = HttpClient(self.config)
+        self._rebuild_http_client()
 
-        mod = args.module
+        mod = args.module or "auto"
+        target_val = args.target or ""
+        if mod == "auto":
+            self._run_smart_auto(target_val, wordlist=args.wordlist, pages=max(1, args.pages))
+            return 0
         if mod == "sqli":
-            result = self.sqli.run(target=args.target or "", mode=args.mode)
+            sqli_mode = args.mode if args.mode in ("auto", "union", "error") else "auto"
+            target, targets = self._load_targets_from_input(target_val)
+            result = self.sqli.run(target=target, targets=targets, mode=sqli_mode)
         elif mod == "admin":
-            result = self.admin_finder.run(target=args.target or "", wordlist_path=args.wordlist)
+            result = self.admin_finder.run(target=target_val, wordlist_path=args.wordlist)
+        elif mod == "login":
+            result = self.login_bypass.run(target=target_val)
         elif mod == "crawl":
-            result = self.crawler.run(target=args.target or "")
+            result = self.crawler.run(target=target_val)
         elif mod == "dork":
-            result = self.dork_scan.run(dork=args.target or "", pages=args.pages)
+            result = self.dork_scan.run(dork=target_val, pages=max(1, args.pages))
         elif mod == "recon":
-            result = self.recon.run(target=args.target or "")
+            result = self.recon.run(target=target_val)
         elif mod == "hash":
+            hash_action = args.mode if args.mode in ("auto", "identify", "generate", "crack") else "auto"
             result = self.hash_tools.run(
-                action=args.mode if args.mode in ("identify", "generate", "crack") else "identify",
-                value=args.target or "",
+                action=hash_action,
+                value=target_val,
                 wordlist_path=args.wordlist,
             )
         else:
@@ -374,6 +535,7 @@ class XNonameApp:
             return 1
 
         self.ui.render_result(result)
+        self._show_html_report_hint()
         return 0
 
 
@@ -382,9 +544,17 @@ def build_parser() -> argparse.ArgumentParser:
         prog="xnoname",
         description="XNONAME - Modular OOP Web Security & SQLi Auditing Suite",
     )
-    parser.add_argument("-m", "--module", choices=["sqli", "admin", "crawl", "dork", "recon", "hash"])
-    parser.add_argument("-t", "--target", help="Target URL, domain, dork, or hash value")
-    parser.add_argument("--mode", default="union", help="Sub-mode (e.g. union/error for sqli; identify/generate/crack for hash)")
+    parser.add_argument(
+        "-m",
+        "--module",
+        choices=["auto", "sqli", "admin", "login", "crawl", "dork", "recon", "hash"],
+    )
+    parser.add_argument("-t", "--target", help="Target URL, domain, IP, dork, hash, or file path")
+    parser.add_argument(
+        "--mode",
+        default="auto",
+        help="Sub-mode (auto/union/error for sqli; auto/identify/generate/crack for hash)",
+    )
     parser.add_argument("-w", "--wordlist", help="Wordlist path for admin finder or hash cracking")
     parser.add_argument("--pages", type=int, default=1, help="Pages per search engine for dork scanner")
     parser.add_argument("--timeout", type=int, help="HTTP timeout in seconds")
@@ -398,7 +568,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     app = XNonameApp()
     try:
-        if args.module:
+        if args.module or args.target:
             return app.run_cli(args)
         app.run_interactive()
         return 0

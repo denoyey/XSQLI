@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from xnoname.core.base import BaseModule, Finding, ScanResult, Severity
 from xnoname.core.payloads import PayloadRegistry
+from xnoname.core.smart import normalize_url
 
 
 class CrawlerScanner(BaseModule):
@@ -95,22 +96,33 @@ class CrawlerScanner(BaseModule):
         max_links: int = 30,
         **kwargs: Any,
     ) -> ScanResult:
-        result = ScanResult(module_name=self.name, target=target)
-        if not target:
+        raw_target = target.strip()
+        norm_target = normalize_url(raw_target)
+        result = ScanResult(module_name=self.name, target=norm_target or raw_target)
+        if not norm_target:
             result.errors.append("Target URL is required.")
+            self.reporter.save_scan_result(result)
             return result
 
-        links = self._collect_links(target, max_links=max_links)
+        links = self._collect_links(norm_target, max_links=max_links)
+        if not links and not raw_target.startswith(("http://", "https://")):
+            https_target = normalize_url(raw_target, default_scheme="https")
+            links = self._collect_links(https_target, max_links=max_links)
+            if links:
+                norm_target = https_target
+                result.target = https_target
+
         if not links:
             result.errors.append("No parameterized URLs discovered on target.")
+            self.reporter.save_scan_result(result)
             return result
 
-        host = self.reporter.extract_host(target)
+        host = self.reporter.extract_host(norm_target)
         self.reporter.save_lines("crawled_links.txt", links, host=host)
         result.add_finding(
             Finding(
                 category="crawl_summary",
-                target=target,
+                target=norm_target,
                 detail=f"Discovered {len(links)} parameterized URL(s)",
                 severity=Severity.INFO,
             )

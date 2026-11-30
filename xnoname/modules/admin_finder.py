@@ -6,6 +6,7 @@ from urllib.parse import urljoin
 
 from xnoname.core.base import BaseModule, Finding, ScanResult, Severity
 from xnoname.core.payloads import PayloadRegistry
+from xnoname.core.smart import extract_form_fields, normalize_url
 
 
 class AdminFinderModule(BaseModule):
@@ -21,14 +22,27 @@ class AdminFinderModule(BaseModule):
         extra_paths: Optional[List[str]] = None,
         **kwargs: Any,
     ) -> ScanResult:
-        result = ScanResult(module_name=self.name, target=target)
-        if not target:
+        norm_target = normalize_url(target)
+        result = ScanResult(module_name=self.name, target=norm_target or target)
+        if not norm_target:
             result.errors.append("Target URL is required.")
+            self.reporter.save_scan_result(result)
             return result
 
-        base_url = target if target.startswith(("http://", "https://")) else f"http://{target}"
+        base_url = norm_target
         if not base_url.endswith("/"):
             base_url += "/"
+
+        if not target.strip().startswith(("http://", "https://")):
+            probe_head = self.http.get(base_url, allow_redirects=True)
+            if probe_head.error:
+                https_url = normalize_url(target, default_scheme="https")
+                if not https_url.endswith("/"):
+                    https_url += "/"
+                https_head = self.http.get(https_url, allow_redirects=True)
+                if not https_head.error:
+                    base_url = https_url
+                    result.target = https_url.rstrip("/")
 
         paths = list(PayloadRegistry.get_admin_paths())
         if extra_paths:
@@ -81,33 +95,49 @@ class LoginBypassModule(BaseModule):
     def run(
         self,
         target: str = "",
-        user_field: str = "username",
-        pass_field: str = "password",
+        user_field: Optional[str] = None,
+        pass_field: Optional[str] = None,
         extra_fields: Optional[Dict[str, str]] = None,
         success_indicator: Optional[str] = None,
         **kwargs: Any,
     ) -> ScanResult:
-        result = ScanResult(module_name=self.name, target=target)
-        if not target:
+        norm_target = normalize_url(target)
+        result = ScanResult(module_name=self.name, target=norm_target or target)
+        if not norm_target:
             result.errors.append("Target login URL is required.")
+            self.reporter.save_scan_result(result)
             return result
 
+        u_field = (user_field or "").strip()
+        p_field = (pass_field or "").strip()
+        if not u_field or not p_field:
+            page_resp = self.http.get(norm_target)
+            if not page_resp.error and page_resp.text:
+                det_user, det_pass = extract_form_fields(page_resp.text)
+                u_field = u_field or det_user or "username"
+                p_field = p_field or det_pass or "password"
+                self.ui.info(f"Auto-detected form fields: user='{u_field}', pass='{p_field}'")
+            else:
+                u_field = u_field or "username"
+                p_field = p_field or "password"
+
         baseline = self.http.post(
-            target,
-            data={user_field: "xnoname_invalid", pass_field: "xnoname_invalid", **(extra_fields or {})},
+            norm_target,
+            data={u_field: "xnoname_invalid", p_field: "xnoname_invalid", **(extra_fields or {})},
             allow_redirects=False,
         )
         if baseline.error:
             result.errors.append(f"Baseline request failed: {baseline.error}")
+            self.reporter.save_scan_result(result)
             return result
 
         for payload in PayloadRegistry.LOGIN_BYPASS_PAYLOADS:
             form_data = {
-                user_field: payload,
-                pass_field: payload,
+                u_field: payload,
+                p_field: payload,
                 **(extra_fields or {}),
             }
-            resp = self.http.post(target, data=form_data, allow_redirects=False)
+            resp = self.http.post(norm_target, data=form_data, allow_redirects=False)
             if resp.error:
                 continue
 
@@ -116,7 +146,7 @@ class LoginBypassModule(BaseModule):
                 result.add_finding(
                     Finding(
                         category="login_sql_error",
-                        target=target,
+                        target=norm_target,
                         detail=f"SQL error triggered ({sql_err})",
                         severity=Severity.HIGH,
                         payload=payload,
@@ -130,7 +160,7 @@ class LoginBypassModule(BaseModule):
                 result.add_finding(
                     Finding(
                         category="login_bypass_candidate",
-                        target=target,
+                        target=norm_target,
                         detail=f"Anomalous auth response: HTTP {resp.status_code} (baseline {baseline.status_code})",
                         severity=Severity.CRITICAL,
                         payload=payload,

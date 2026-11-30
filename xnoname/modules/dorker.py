@@ -53,6 +53,7 @@ class DorkGenerator(BaseModule):
                     severity=Severity.INFO,
                 )
             )
+        self.reporter.save_scan_result(result)
         return result
 
 
@@ -110,11 +111,13 @@ class DorkScanner(BaseModule):
         result = ScanResult(module_name=self.name, target=dork)
         if not dork:
             result.errors.append("Dork query is required.")
+            self.reporter.save_scan_result(result)
             return result
 
         urls = self._query_engines(dork, max(1, pages))
         if not urls:
             result.errors.append("No external URLs extracted from search engines.")
+            self.reporter.save_scan_result(result)
             return result
 
         self.reporter.save_lines("dork_urls.txt", urls)

@@ -4,10 +4,11 @@ import base64
 import difflib
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from xnoname.core.base import BaseModule, Finding, ScanResult, Severity
 from xnoname.core.payloads import MARKER_HEX, MARKER_TEXT, PayloadRegistry, TamperProfile
+from xnoname.core.smart import normalize_url
 
 
 class ParameterSplitter:
@@ -221,6 +222,24 @@ class SQLiModule(BaseModule):
         self.union_scanner = UnionSQLiScanner(self)
         self.error_scanner = ErrorSQLiScanner(self)
 
+    def _discover_param_urls(self, base_url: str, max_links: int = 20) -> List[str]:
+        """Auto-discover parameterized links when a base URL without query params is provided."""
+        resp = self.http.get(base_url)
+        if resp.error or not resp.text:
+            return []
+        base_host = urlparse(base_url).netloc
+        found: List[str] = []
+        seen = set()
+        for raw_href in re.findall(r'href=["\']([^"\'#]+)["\']', resp.text, re.IGNORECASE):
+            full = urljoin(base_url, raw_href.strip())
+            parsed = urlparse(full)
+            if parsed.scheme in ("http", "https") and parsed.netloc == base_host and parsed.query and full not in seen:
+                seen.add(full)
+                found.append(full)
+                if len(found) >= max_links:
+                    break
+        return found
+
     def run(
         self,
         target: str = "",
@@ -235,18 +254,38 @@ class SQLiModule(BaseModule):
         auto_dump: bool = False,
         **kwargs: Any,
     ) -> ScanResult:
-        target_list = targets if targets else ([target.strip()] if target.strip() else [])
-        agg_result = ScanResult(module_name=f"sqli_{mode}", target=target.strip() or "none")
+        raw_list = [item.strip() for item in (targets if targets else ([target] if target.strip() else [])) if item.strip()]
+        target_list = [normalize_url(item) for item in raw_list]
+        agg_result = ScanResult(
+            module_name=f"sqli_{mode}",
+            target=(target_list[0] if target_list else target.strip()) or "none",
+        )
         if not target_list:
             agg_result.errors.append("Target URL or URL list file is required.")
+            self.reporter.save_scan_result(agg_result)
             return agg_result
 
-        for raw_url in target_list:
-            expanded = (
-                ParameterSplitter.split_get_params(raw_url)
-                if method.upper() == "GET" and not encode_b64
-                else [raw_url]
-            )
+        for raw_orig, raw_url in zip(raw_list, target_list):
+            if method.upper() == "GET" and not encode_b64 and "?" not in raw_url:
+                self.ui.info(f"No query parameters in {raw_url}; auto-crawling for parameterized links...")
+                discovered = self._discover_param_urls(raw_url)
+                if not discovered and not raw_orig.startswith(("http://", "https://")):
+                    https_url = normalize_url(raw_orig, default_scheme="https")
+                    discovered = self._discover_param_urls(https_url)
+                    if discovered:
+                        raw_url = https_url
+                if not discovered:
+                    agg_result.errors.append(f"{raw_url}: No parameterized links found to test.")
+                    continue
+                expanded: List[str] = []
+                for link in discovered:
+                    expanded.extend(ParameterSplitter.split_get_params(link))
+            else:
+                expanded = (
+                    ParameterSplitter.split_get_params(raw_url)
+                    if method.upper() == "GET" and not encode_b64
+                    else [raw_url]
+                )
             for url in expanded:
                 self.ui.info(f"Testing [{mode.upper()}] {url}")
                 if mode == "error":
@@ -261,6 +300,9 @@ class SQLiModule(BaseModule):
                 if not is_vuln:
                     if reason:
                         agg_result.errors.append(f"{url}: {reason}")
+                    if mode == "auto" and method.upper() == "GET" and not encode_b64:
+                        for f in self.error_scanner.scan(url):
+                            agg_result.add_finding(f)
                     continue
 
                 agg_result.add_finding(
@@ -277,6 +319,9 @@ class SQLiModule(BaseModule):
                 )
                 if not cols:
                     self.ui.warning(f"Could not determine column count for {url}")
+                    if mode == "auto" and method.upper() == "GET" and not encode_b64:
+                        for f in self.error_scanner.scan(url):
+                            agg_result.add_finding(f)
                     continue
 
                 profile, inj_cols = self.union_scanner.find_injectable_columns(
@@ -284,6 +329,9 @@ class SQLiModule(BaseModule):
                 )
                 if not profile or not inj_cols:
                     self.ui.warning(f"Columns={cols}, but no reflected UNION column found.")
+                    if mode == "auto" and method.upper() == "GET" and not encode_b64:
+                        for f in self.error_scanner.scan(url):
+                            agg_result.add_finding(f)
                     continue
 
                 agg_result.add_finding(
