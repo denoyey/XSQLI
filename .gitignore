@@ -51,3 +51,4 @@ Thumbs.db
 # Local agent instructions & prompts
 .agents/
 prompt.txt
+output/

@@ -467,6 +467,23 @@ class XNonameApp:
         self._rebuild_http_client()
         self.ui.success("Configuration updated.")
 
+    def _run_module_loop(self, runner: Callable[[], None], allow_repeat: bool = True) -> None:
+        while True:
+            self.ui.clear()
+            self.ui.render_header()
+            try:
+                runner()
+            except KeyboardInterrupt:
+                self.ui.warning("Operation interrupted by user.")
+            except Exception as exc:  # pragma: no cover - interactive guard
+                self.ui.error(f"Unexpected error: {exc}")
+
+            if not allow_repeat:
+                self.ui.ask("Press Enter to return to Command Matrix", default="")
+                return
+            if not self.ui.confirm("Repeat this module? (No to return to Command Matrix)", default=False):
+                return
+
     def run_interactive(self) -> None:
         """Start the interactive Rich Command Matrix loop."""
         try:
@@ -480,30 +497,15 @@ class XNonameApp:
                     break
 
                 handler = self._actions.get(choice.lower())
-                if not handler:
+                if handler:
+                    self._run_module_loop(handler, allow_repeat=(choice.lower() != "99"))
+                else:
                     kind, _ = classify_input(choice)
                     if kind not in ("empty", "text"):
-                        self.ui.clear()
-                        self.ui.render_header()
-                        try:
-                            self._handle_smart_auto(choice)
-                        except KeyboardInterrupt:
-                            self.ui.warning("Operation interrupted by user.")
-                        except Exception as exc:  # pragma: no cover - interactive guard
-                            self.ui.error(f"Unexpected error: {exc}")
+                        self._run_module_loop(lambda c=choice: self._handle_smart_auto(c), allow_repeat=True)
                     else:
                         self.ui.error(f"Invalid selection: {choice}")
-                else:
-                    self.ui.clear()
-                    self.ui.render_header()
-                    try:
-                        handler()
-                    except KeyboardInterrupt:
-                        self.ui.warning("Operation interrupted by user.")
-                    except Exception as exc:  # pragma: no cover - interactive guard
-                        self.ui.error(f"Unexpected error: {exc}")
-
-                self.ui.ask("Press Enter to return to Command Matrix", default="")
+                        self.ui.ask("Press Enter to return to Command Matrix", default="")
         except (KeyboardInterrupt, EOFError):
             self.ui.console.print()
             self.ui.info("Interrupted. Closing XNONAME.")
