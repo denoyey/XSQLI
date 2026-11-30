@@ -78,6 +78,7 @@ class XConsole:
             padding=(0, 2),
         )
         self.console.print(panel)
+        self.console.print()
 
     def render_menu(self, sections: Sequence[Tuple[str, List[Tuple[str, str, str]]]]) -> None:
         """Render a categorized multi-column command grid."""
@@ -125,6 +126,7 @@ class XConsole:
 
     def render_result(self, result: ScanResult) -> None:
         """Display a structured findings table for a ScanResult."""
+        self.console.print()
         if not result.findings:
             self.warning(f"No findings recorded for {result.target} ({result.module_name}).")
         else:
@@ -148,8 +150,10 @@ class XConsole:
                 )
             self.console.print(table)
 
-        for err in result.errors:
-            self.error(err)
+        if result.errors:
+            self.console.print()
+            for err in result.errors:
+                self.error(err)
 
     def render_kv_table(self, title: str, rows: Iterable[Tuple[str, str]]) -> None:
         table = Table(title=title, box=box.ROUNDED, border_style="cyan", expand=True)

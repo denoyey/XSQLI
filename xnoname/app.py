@@ -118,9 +118,11 @@ class XNonameApp:
 
     def _show_html_report_hint(self) -> None:
         if self.reporter.last_html_path:
+            self.ui.console.print()
             self.ui.success(f"HTML report saved: {self.reporter.last_html_path}")
 
     def _run_and_render(self, label: str, fn: Callable[[], ScanResult]) -> None:
+        self.ui.console.print()
         with self.ui.status(f"Running {label}..."):
             result = fn()
         self.ui.render_result(result)
@@ -235,21 +237,34 @@ class XNonameApp:
         )
 
     def _handle_dork_scan(self) -> None:
-        dork = self.ui.ask("Dork query (e.g. inurl:artists.php?artist=)").strip()
+        raw_dork = self.ui.ask("Dork query or dork list file (e.g. inurl:artists.php?artist=)").strip()
+        if not raw_dork:
+            self.ui.error("Dork query or file is required.")
+            return
         pages = self._ask_int("Pages per engine", default=1, minimum=1)
         check_sqli = self.ui.confirm("Probe discovered parameterized URLs for SQL errors?", default=True)
         auto_exploit = self.ui.confirm("Auto-run SQLi Union audit on SQLi candidates?", default=False) if check_sqli else False
-        with self.ui.status("Running Dork Scanner..."):
-            result = self.dork_scan.run(dork=dork, pages=pages, check_sqli=check_sqli)
-        self.ui.render_result(result)
+        auto_dump = self.ui.confirm("Auto-dump email/user/pass columns on exploited sites?", default=False) if auto_exploit else False
+
+        dork_path = Path(raw_dork)
+        dorks = (
+            [line.strip() for line in dork_path.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip()]
+            if dork_path.is_file()
+            else [raw_dork]
+        )
+        candidates: List[str] = []
+        for dork in dorks:
+            with self.ui.status(f"Running Dork Scanner: {dork}"):
+                result = self.dork_scan.run(dork=dork, pages=pages, check_sqli=check_sqli)
+            self.ui.render_result(result)
+            candidates.extend(f.target for f in result.findings if f.category == "dork_sqli_candidate")
         self._show_html_report_hint()
-        if auto_exploit:
-            candidates = [f.target for f in result.findings if f.category == "dork_sqli_candidate"]
-            if candidates:
-                self._run_and_render(
-                    "Auto SQLi Union Audit",
-                    lambda: self.sqli.run(targets=candidates, mode="union"),
-                )
+        if auto_exploit and candidates:
+            unique_candidates = list(dict.fromkeys(candidates))
+            self._run_and_render(
+                "Auto SQLi Union Audit",
+                lambda: self.sqli.run(targets=unique_candidates, mode="union", auto_dump=auto_dump),
+            )
 
     def _handle_admin_finder(self) -> None:
         target = self.ui.ask("Base target URL (e.g. http://testphp.vulnweb.com)").strip()
@@ -478,6 +493,7 @@ class XNonameApp:
             except Exception as exc:  # pragma: no cover - interactive guard
                 self.ui.error(f"Unexpected error: {exc}")
 
+            self.ui.console.print()
             if not allow_repeat:
                 self.ui.ask("Press Enter to return to Command Matrix", default="")
                 return
