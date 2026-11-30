@@ -68,7 +68,10 @@ class CrawlerScanner(BaseModule):
         traversal = "../" * max(1, self.config.lfi_depth)
         for idx, (param, _) in enumerate(pairs):
             for target_file in PayloadRegistry.LFI_PROBES:
-                payload = f"{traversal}{target_file}"
+                if target_file.startswith(("php://", "....//", "..%2f", "%2e%2e")):
+                    payload = target_file
+                else:
+                    payload = f"{traversal}{target_file}"
                 test_url = self._inject_param_value(url, idx, payload)
                 resp = self.http.get(test_url)
                 if resp.error:

