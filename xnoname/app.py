@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from xnoname.config import AppConfig
+from xnoname.config import AppConfig, mask_proxy_url, validate_proxy_url
 from xnoname.core import HttpClient, ResultReporter, ScanResult, classify_input, extract_form_fields, normalize_url
 from xnoname.modules import (
     AdminFinderModule,
@@ -126,18 +126,24 @@ class XNonameApp:
         self.ui.render_result(result)
         self._show_html_report_hint()
 
-    def _load_targets_from_input(self, raw_input: str) -> Tuple[str, Optional[List[str]]]:
+    def _load_targets_from_input(self, raw_input: str, max_targets: int = 10000) -> Tuple[str, Optional[List[str]]]:
         cleaned = raw_input.strip()
         if not cleaned:
             return "", None
         candidate = Path(cleaned)
-        if candidate.is_file():
-            lines = [
-                line.strip()
-                for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines()
-                if line.strip()
-            ]
-            return "", lines
+        try:
+            if candidate.is_file():
+                lines: List[str] = []
+                with candidate.open("r", encoding="utf-8", errors="ignore") as fh:
+                    for line in fh:
+                        item = line.strip()
+                        if item:
+                            lines.append(item)
+                            if len(lines) >= max_targets:
+                                break
+                return "", lines
+        except OSError:
+            pass
         return cleaned, None
 
     def _handle_sqli_union(self) -> None:
@@ -173,7 +179,10 @@ class XNonameApp:
         if not url:
             self.ui.error("Target URL cannot be empty.")
             return
-        method = self.ui.ask("HTTP method (GET/POST)", default="POST").upper()
+        method = self.ui.ask("HTTP method (GET/POST)", default="POST").strip().upper()
+        if method not in ("GET", "POST"):
+            self.ui.error(f"Unsupported HTTP method '{method}'. Only GET and POST are allowed.")
+            return
         encode_b64 = self.ui.confirm("Encode payload as Base64?", default=False)
         post_data: Optional[Dict[str, str]] = None
         post_param: Optional[str] = None
@@ -276,7 +285,7 @@ class XNonameApp:
         self._show_html_report_hint()
         if auto_sqli:
             host = self.reporter.extract_host(target)
-            links_file = self.config.output_dir / host / "crawled_links.txt"
+            links_file = self.config.ensure_output_dir(host) / "crawled_links.txt"
             if links_file.is_file():
                 links = [l.strip() for l in links_file.read_text(encoding="utf-8").splitlines() if l.strip()]
                 if links:
@@ -318,15 +327,16 @@ class XNonameApp:
             result = self.recon.run(target=target)
         self.ui.render_result(result)
         self._show_html_report_hint()
-        host = self.recon.normalize_host(target)
-        rev_file = self.config.output_dir / host / "reverse_ip_domains.txt"
+        host = self.reporter.extract_host(self.recon.normalize_host(target))
+        rev_file = self.config.ensure_output_dir(host) / "reverse_ip_domains.txt"
         if rev_file.is_file() and self.ui.confirm("Crawl & SQLi-check discovered co-hosted domains?", default=False):
             domains = [d.strip() for d in rev_file.read_text(encoding="utf-8").splitlines() if d.strip()][:10]
             all_links: List[str] = []
             for dom in domains:
                 crawl_res = self.crawler.run(target=f"http://{dom}", check_xss=False, check_lfi=False, max_links=10)
                 if crawl_res.success:
-                    dom_links = self.config.output_dir / dom / "crawled_links.txt"
+                    dom_host = self.reporter.extract_host(dom)
+                    dom_links = self.config.ensure_output_dir(dom_host) / "crawled_links.txt"
                     if dom_links.is_file():
                         all_links.extend(l.strip() for l in dom_links.read_text(encoding="utf-8").splitlines() if l.strip())
             if all_links:
@@ -392,7 +402,7 @@ class XNonameApp:
                 lambda: self.crawler.run(target=normalized, check_xss=True, check_lfi=True),
             )
             host = self.reporter.extract_host(normalized)
-            links_file = self.config.output_dir / host / "crawled_links.txt"
+            links_file = self.config.ensure_output_dir(host) / "crawled_links.txt"
             if links_file.is_file():
                 links = [l.strip() for l in links_file.read_text(encoding="utf-8").splitlines() if l.strip()]
                 if links:
@@ -442,14 +452,18 @@ class XNonameApp:
                 ("timeout", f"{self.config.timeout}s"),
                 ("max_columns", str(self.config.max_columns)),
                 ("lfi_depth", str(self.config.lfi_depth)),
-                ("proxy", self.config.proxy or "direct"),
+                ("proxy", mask_proxy_url(self.config.proxy)),
                 ("output_dir", str(self.config.output_dir)),
             ],
         )
         self.config.timeout = self._ask_int("HTTP timeout (seconds)", default=self.config.timeout, minimum=1)
         self.config.max_columns = self._ask_int("Max ORDER BY columns", default=self.config.max_columns, minimum=1)
         proxy_in = self.ui.ask("HTTP/SOCKS proxy URL (blank for direct)", default=self.config.proxy or "")
-        self.config.proxy = proxy_in.strip() or None
+        try:
+            self.config.proxy = validate_proxy_url(proxy_in)
+        except ValueError as exc:
+            self.ui.error(str(exc))
+            return
         self._rebuild_http_client()
         self.ui.success("Configuration updated.")
 
@@ -499,7 +513,11 @@ class XNonameApp:
         if args.timeout:
             self.config.timeout = max(1, args.timeout)
         if args.proxy:
-            self.config.proxy = args.proxy
+            try:
+                self.config.proxy = validate_proxy_url(args.proxy)
+            except ValueError as exc:
+                self.ui.error(str(exc))
+                return 1
         if args.output_dir:
             self.config.output_dir = Path(args.output_dir)
         self._rebuild_http_client()

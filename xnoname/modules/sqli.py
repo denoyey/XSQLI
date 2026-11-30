@@ -372,7 +372,8 @@ class SQLiModule(BaseModule):
                                 method, post_data, post_param, encode_b64,
                             )
                             if rows:
-                                self.reporter.save_lines(f"dump_{tbl}.txt", rows, host=host)
+                                safe_tbl = self.reporter._safe_filename(tbl, fallback="table")
+                                self.reporter.save_lines(f"dump_{safe_tbl}.txt", rows, host=host)
                                 agg_result.add_finding(
                                     Finding(
                                         category="sqli_data_dump",
@@ -389,7 +390,8 @@ class SQLiModule(BaseModule):
                     )
                     if rows:
                         host = self.reporter.extract_host(url)
-                        self.reporter.save_lines(f"dump_{dump_table}.txt", rows, host=host)
+                        safe_tbl = self.reporter._safe_filename(dump_table, fallback="table")
+                        self.reporter.save_lines(f"dump_{safe_tbl}.txt", rows, host=host)
                         agg_result.add_finding(
                             Finding(
                                 category="sqli_data_dump",

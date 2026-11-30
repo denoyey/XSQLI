@@ -3,6 +3,7 @@
 from datetime import datetime
 import html
 import json
+import os
 from pathlib import Path
 import re
 from typing import Iterable, Optional
@@ -42,19 +43,43 @@ class ResultReporter:
         safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", host).strip("._-")
         return safe[:64] or "unknown_host"
 
+    @staticmethod
+    def _safe_filename(filename: str, fallback: str = "report.txt") -> str:
+        name = Path((filename or "").strip()).name
+        safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", name).strip("._-")
+        return safe[:128] or fallback
+
+    @classmethod
+    def _resolve_output_path(cls, out_dir: Path, filename: str, fallback: str = "report.txt") -> Path:
+        root = out_dir.resolve()
+        safe_name = cls._safe_filename(filename, fallback=fallback)
+        candidate = (root / safe_name).resolve()
+        if not candidate.is_relative_to(root):
+            candidate = root / fallback
+        return candidate
+
+    @staticmethod
+    def _restrict_file_permissions(path: Path) -> None:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
     def save_lines(self, filename: str, lines: Iterable[str], host: Optional[str] = None) -> Path:
         out_dir = self.config.ensure_output_dir(host)
-        target_file = out_dir / filename
+        target_file = self._resolve_output_path(out_dir, filename, fallback="output.txt")
         unique_lines = list(dict.fromkeys(line.strip() for line in lines if line.strip()))
         with target_file.open("a", encoding="utf-8") as fh:
             for line in unique_lines:
                 fh.write(f"{line}\n")
+        self._restrict_file_permissions(target_file)
         return target_file
 
     def save_scan_result(self, result: ScanResult) -> Path:
         host = self.extract_host(result.target)
         out_dir = self.config.ensure_output_dir(host)
-        report_file = out_dir / f"{result.module_name}_report.json"
+        safe_mod = self._safe_filename(result.module_name, fallback="scan")
+        report_file = self._resolve_output_path(out_dir, f"{safe_mod}_report.json", fallback="scan_report.json")
         payload = {
             "module": result.module_name,
             "target": result.target,
@@ -74,6 +99,7 @@ class ResultReporter:
             ],
         }
         report_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        self._restrict_file_permissions(report_file)
         self.last_html_path = self.save_html_report(result, host=host)
         return report_file
 
@@ -81,7 +107,8 @@ class ResultReporter:
         """Render a clean, self-contained HTML web report with a styled findings table."""
         resolved_host = host or self.extract_host(result.target)
         out_dir = self.config.ensure_output_dir(resolved_host)
-        html_file = out_dir / f"{result.module_name}_report.html"
+        safe_mod = self._safe_filename(result.module_name, fallback="scan")
+        html_file = self._resolve_output_path(out_dir, f"{safe_mod}_report.html", fallback="scan_report.html")
 
         now_local = datetime.now().astimezone()
         tz_label = now_local.strftime("%Z").strip() or f"UTC{now_local.strftime('%z')}"
@@ -133,6 +160,7 @@ class ResultReporter:
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
     <title>XSQLI Report — {html.escape(result.module_name)}</title>
     <style>
         :root {{
@@ -362,6 +390,7 @@ class ResultReporter:
 </html>
 """
         html_file.write_text(doc, encoding="utf-8")
+        self._restrict_file_permissions(html_file)
         return html_file
 
     def append_finding_line(self, filename: str, finding: Finding) -> Path:

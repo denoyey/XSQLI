@@ -1,10 +1,14 @@
 """Network and host reconnaissance module (DNS, headers, Reverse IP) for XNONAME."""
 
+import re
 import socket
 from typing import Any, List
 from urllib.parse import urlparse
 
 from xnoname.core.base import BaseModule, Finding, ScanResult, Severity
+
+
+VALID_DOMAIN_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$")
 
 
 class ReverseIPLookup(BaseModule):
@@ -55,12 +59,12 @@ class ReverseIPLookup(BaseModule):
                 )
             )
 
-        api_resp = self.http.get(f"https://api.hackertarget.com/reverseiplookup/?q={ip_addr}")
+        api_resp = self.http.get("https://api.hackertarget.com/reverseiplookup/", params={"q": ip_addr})
         if not api_resp.error and api_resp.text and "error" not in api_resp.text.lower():
             domains: List[str] = [
                 line.strip()
                 for line in api_resp.text.splitlines()
-                if line.strip() and "API count exceeded" not in line
+                if line.strip() and "API count exceeded" not in line and VALID_DOMAIN_RE.match(line.strip())
             ]
             if domains:
                 self.reporter.save_lines("reverse_ip_domains.txt", domains, host=host)

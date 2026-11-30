@@ -3,13 +3,14 @@
 from dataclasses import dataclass
 import random
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 import warnings
 
 import requests
 from requests.exceptions import RequestException
 import urllib3
 
-from xnoname.config import AppConfig
+from xnoname.config import AppConfig, validate_proxy_url
 
 
 @dataclass
@@ -36,8 +37,21 @@ class HttpClient:
         self._session = requests.Session()
         if not config.verify_ssl:
             warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)
-        if config.proxy:
-            self._session.proxies.update({"http": config.proxy, "https": config.proxy})
+        validated_proxy = validate_proxy_url(config.proxy)
+        if validated_proxy:
+            self._session.proxies.update({"http": validated_proxy, "https": validated_proxy})
+
+    @staticmethod
+    def _validate_http_url(url: str) -> Optional[str]:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+            return "Invalid URL: contains control characters."
+        try:
+            parsed = urlparse(url)
+        except ValueError as exc:
+            return f"Invalid URL: {exc}"
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return f"Unsupported or invalid URL scheme for '{url}' (only http/https allowed)."
+        return None
 
     def _build_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         headers = dict(self.config.default_headers)
@@ -45,6 +59,25 @@ class HttpClient:
         if extra:
             headers.update(extra)
         return headers
+
+    def _read_bounded_text(self, resp: requests.Response) -> str:
+        limit = max(1024, self.config.max_response_bytes)
+        chunks = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            remaining = limit - total
+            if remaining <= 0:
+                break
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+        encoding = resp.encoding or resp.apparent_encoding or "utf-8"
+        return raw.decode(encoding, errors="replace")
 
     def request(
         self,
@@ -56,8 +89,18 @@ class HttpClient:
         allow_redirects: bool = True,
     ) -> HttpResponse:
         """Perform an HTTP request and return a normalized HttpResponse."""
+        url_err = self._validate_http_url(url)
+        if url_err:
+            return HttpResponse(
+                url=url,
+                status_code=0,
+                text="",
+                headers={},
+                elapsed_ms=0.0,
+                error=url_err,
+            )
         try:
-            resp = self._session.request(
+            with self._session.request(
                 method=method.upper(),
                 url=url,
                 params=params,
@@ -66,14 +109,27 @@ class HttpClient:
                 timeout=self.config.timeout,
                 verify=self.config.verify_ssl,
                 allow_redirects=allow_redirects,
-            )
-            return HttpResponse(
-                url=str(resp.url),
-                status_code=resp.status_code,
-                text=resp.text,
-                headers=dict(resp.headers),
-                elapsed_ms=round(resp.elapsed.total_seconds() * 1000, 2),
-            )
+                stream=True,
+            ) as resp:
+                final_url = str(resp.url)
+                final_err = self._validate_http_url(final_url)
+                if final_err:
+                    return HttpResponse(
+                        url=final_url,
+                        status_code=0,
+                        text="",
+                        headers={},
+                        elapsed_ms=0.0,
+                        error=final_err,
+                    )
+                text = self._read_bounded_text(resp)
+                return HttpResponse(
+                    url=final_url,
+                    status_code=resp.status_code,
+                    text=text,
+                    headers=dict(resp.headers),
+                    elapsed_ms=round(resp.elapsed.total_seconds() * 1000, 2),
+                )
         except RequestException as exc:
             return HttpResponse(
                 url=url,

@@ -6,13 +6,14 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
 from xnoname import __version__
-from xnoname.config import AppConfig
+from xnoname.config import AppConfig, mask_proxy_url
 from xnoname.core.base import Finding, ScanResult
 from xnoname.ui.theme import XNONAME_THEME
 
@@ -56,14 +57,16 @@ class XConsole:
             ("  |  ", "muted"),
             ("Modular OOP Web Security Suite", "info"),
         )
-        realtime_str = self._format_local_datetime()
+        realtime_str = escape(self._format_local_datetime())
         banner_text = Text(XSQLI_BANNER, style="brand")
+        masked_proxy = escape(mask_proxy_url(self.config.proxy))
+        safe_output_dir = escape(str(self.config.output_dir))
         meta = (
             f"\n[muted]Time:[/muted] [accent]{realtime_str}[/accent]\n"
             f"[muted]Timeout:[/muted] [key]{self.config.timeout}s[/key]   "
             f"[muted]Max Cols:[/muted] [key]{self.config.max_columns}[/key]   "
-            f"[muted]Proxy:[/muted] [key]{self.config.proxy or 'direct'}[/key]   "
-            f"[muted]Output:[/muted] [key]{self.config.output_dir}[/key]"
+            f"[muted]Proxy:[/muted] [key]{masked_proxy}[/key]   "
+            f"[muted]Output:[/muted] [key]{safe_output_dir}[/key]"
         )
         body = Text.assemble(banner_text, "\n", Text.from_markup(meta))
         panel = Panel(
@@ -97,27 +100,28 @@ class XConsole:
         self.console.print(Panel(grid, title="[brand]Command Matrix[/brand]", border_style="cyan", box=box.ROUNDED))
 
     def info(self, message: str) -> None:
-        self.console.print(f"[info][*][/info] {message}")
+        self.console.print(f"[info][*][/info] {escape(str(message))}")
 
     def success(self, message: str) -> None:
-        self.console.print(f"[success][+][/success] {message}")
+        self.console.print(f"[success][+][/success] {escape(str(message))}")
 
     def warning(self, message: str) -> None:
-        self.console.print(f"[warning][!][/warning] {message}")
+        self.console.print(f"[warning][!][/warning] {escape(str(message))}")
 
     def error(self, message: str) -> None:
-        self.console.print(f"[error][-][/error] {message}")
+        self.console.print(f"[error][-][/error] {escape(str(message))}")
 
     def ask(self, prompt_text: str, default: Optional[str] = None) -> str:
+        safe_prompt = escape(prompt_text)
         if default is not None:
-            return Prompt.ask(f"[accent]>[/accent] {prompt_text}", default=default, console=self.console)
-        return Prompt.ask(f"[accent]>[/accent] {prompt_text}", console=self.console)
+            return Prompt.ask(f"[accent]>[/accent] {safe_prompt}", default=default, console=self.console)
+        return Prompt.ask(f"[accent]>[/accent] {safe_prompt}", console=self.console)
 
     def confirm(self, prompt_text: str, default: bool = False) -> bool:
-        return Confirm.ask(f"[accent]?[/accent] {prompt_text}", default=default, console=self.console)
+        return Confirm.ask(f"[accent]?[/accent] {escape(prompt_text)}", default=default, console=self.console)
 
     def status(self, message: str):
-        return self.console.status(f"[info]{message}[/info]", spinner="dots")
+        return self.console.status(f"[info]{escape(message)}[/info]", spinner="dots")
 
     def render_result(self, result: ScanResult) -> None:
         """Display a structured findings table for a ScanResult."""

@@ -89,7 +89,8 @@ class DorkScanner(BaseModule):
     def _query_engines(self, dork: str, pages: int) -> List[str]:
         collected: List[str] = []
         encoded = quote_plus(dork)
-        for page in range(1, pages + 1):
+        capped_pages = max(1, min(pages, 20))
+        for page in range(1, capped_pages + 1):
             offset = (page - 1) * 10 + 1
             endpoints = [
                 f"https://www.bing.com/search?q={encoded}&first={offset}",
