@@ -1,6 +1,7 @@
 """Reusable HTTP client wrapper with UA rotation, proxy, and safe defaults."""
 
 from dataclasses import dataclass
+import importlib
 import random
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
@@ -60,8 +61,29 @@ class HttpClient:
             headers.update(extra)
         return headers
 
+    @staticmethod
+    def _detect_encoding(raw: bytes, declared_encoding: Optional[str]) -> str:
+        if declared_encoding:
+            return declared_encoding
+        try:
+            charset_normalizer = importlib.import_module("charset_normalizer")
+            best = charset_normalizer.from_bytes(raw[:65536]).best()
+            if best and best.encoding:
+                return str(best.encoding)
+        except Exception:
+            pass
+        try:
+            chardet = importlib.import_module("chardet")
+            detected = chardet.detect(raw[:65536]).get("encoding")
+            if detected:
+                return str(detected)
+        except Exception:
+            pass
+        return "utf-8"
+
     def _read_bounded_text(self, resp: requests.Response) -> str:
         limit = max(1024, self.config.max_response_bytes)
+        declared_encoding = resp.encoding
         chunks = []
         total = 0
         for chunk in resp.iter_content(chunk_size=65536):
@@ -76,8 +98,11 @@ class HttpClient:
             chunks.append(chunk)
             total += len(chunk)
         raw = b"".join(chunks)
-        encoding = resp.encoding or resp.apparent_encoding or "utf-8"
-        return raw.decode(encoding, errors="replace")
+        encoding = self._detect_encoding(raw, declared_encoding)
+        try:
+            return raw.decode(encoding, errors="replace")
+        except LookupError:
+            return raw.decode("utf-8", errors="replace")
 
     def request(
         self,
